@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"testing"
 
 	"github.com/ory/x/sqlxx"
@@ -610,6 +611,83 @@ func TestHandler(t *testing.T) {
 				originalRAT := gjson.Get(expected, "registration_access_token").String()
 				_, res := fetchWithBearerAuth(t, "DELETE", ts.URL+client.DynClientsHandlerPath+"/"+expectedID, originalRAT, nil)
 				assert.Equal(t, http.StatusNoContent, res.StatusCode)
+			})
+		})
+
+		t.Run("case=query-param addressing for URL client ids", func(t *testing.T) {
+			// CIMD/MCP clients use an https URL as their client_id
+			// (draft-ietf-oauth-client-id-metadata-document). Such ids can never
+			// be matched as a path segment because the router decodes %2F before
+			// matching, so the admin API accepts ?client_id= addressing instead.
+			clientID := "https://mcp.example.com/oauth/client-metadata.json"
+			encodedID := url.QueryEscape(clientID)
+
+			created := createClient(t, &client.Client{
+				ID:                      clientID,
+				Name:                    "URL-identified client",
+				RedirectURIs:            []string{"http://127.0.0.1/callback"},
+				TokenEndpointAuthMethod: "none",
+			}, ts, client.ClientsHandlerPath)
+			require.Equal(t, clientID, getClientID(created))
+
+			t.Run("path addressing cannot match ids containing slashes", func(t *testing.T) {
+				_, res := fetch(t, ts.URL+client.ClientsHandlerPath+"/"+encodedID)
+				assert.Equal(t, http.StatusNotFound, res.StatusCode)
+			})
+
+			t.Run("method=GET returns a one-element list", func(t *testing.T) {
+				body, res := fetch(t, ts.URL+client.ClientsHandlerPath+"?client_id="+encodedID)
+				require.Equal(t, http.StatusOK, res.StatusCode, body)
+				require.True(t, gjson.Parse(body).IsArray(), body)
+				require.EqualValues(t, 1, gjson.Get(body, "#").Int(), body)
+				assert.Equal(t, clientID, gjson.Get(body, "0.client_id").String())
+				assert.Empty(t, gjson.Get(body, "0.client_secret").String())
+			})
+
+			t.Run("method=GET with an unknown id returns an empty list", func(t *testing.T) {
+				body, res := fetch(t, ts.URL+client.ClientsHandlerPath+"?client_id="+url.QueryEscape("https://unknown.example.com/client.json"))
+				require.Equal(t, http.StatusOK, res.StatusCode, body)
+				require.True(t, gjson.Parse(body).IsArray(), body)
+				assert.EqualValues(t, 0, gjson.Get(body, "#").Int(), body)
+			})
+
+			t.Run("method=PUT updates by query param", func(t *testing.T) {
+				payload, err := sjson.Set(created, "redirect_uris", []string{"http://127.0.0.1/other-callback"})
+				require.NoError(t, err)
+				body, res := makeJSON(t, ts, "PUT", client.ClientsHandlerPath+"?client_id="+encodedID, json.RawMessage(payload))
+				require.Equal(t, http.StatusOK, res.StatusCode, body)
+				assert.Equal(t, clientID, getClientID(body))
+				assert.Equal(t, "http://127.0.0.1/other-callback", gjson.Get(body, "redirect_uris.0").String())
+			})
+
+			t.Run("method=PATCH updates by query param", func(t *testing.T) {
+				body, res := makeJSON(t, ts, "PATCH", client.ClientsHandlerPath+"?client_id="+encodedID, []map[string]interface{}{
+					{"op": "replace", "path": "/client_name", "value": "Patched name"},
+				})
+				require.Equal(t, http.StatusOK, res.StatusCode, body)
+				assert.Equal(t, "Patched name", gjson.Get(body, "client_name").String())
+			})
+
+			t.Run("missing id returns bad request", func(t *testing.T) {
+				for _, method := range []string{"PUT", "PATCH", "DELETE"} {
+					t.Run("method="+method, func(t *testing.T) {
+						var payload interface{} = json.RawMessage(created)
+						if method == "PATCH" {
+							payload = []map[string]interface{}{}
+						}
+						body, res := makeJSON(t, ts, method, client.ClientsHandlerPath, payload)
+						assert.Equal(t, http.StatusBadRequest, res.StatusCode, body)
+					})
+				}
+			})
+
+			t.Run("method=DELETE removes by query param", func(t *testing.T) {
+				_, res := makeJSON(t, ts, "DELETE", client.ClientsHandlerPath+"?client_id="+encodedID, nil)
+				require.Equal(t, http.StatusNoContent, res.StatusCode)
+
+				body, getRes := fetch(t, ts.URL+client.ClientsHandlerPath+"?client_id="+encodedID)
+				require.Equal(t, http.StatusOK, getRes.StatusCode, body)
+				assert.EqualValues(t, 0, gjson.Get(body, "#").Int(), body)
 			})
 		})
 	})

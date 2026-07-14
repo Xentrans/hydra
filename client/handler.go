@@ -23,6 +23,7 @@ import (
 	"github.com/ory/x/jsonx"
 	"github.com/ory/x/openapix"
 	"github.com/ory/x/pagination/tokenpagination"
+	"github.com/ory/x/sqlcon"
 	"github.com/ory/x/urlx"
 	"github.com/ory/x/uuidx"
 )
@@ -42,6 +43,16 @@ func NewHandler(r InternalRegistry) *Handler {
 	}
 }
 
+// clientIDFromRequest returns the client id from the `:id` path parameter,
+// falling back to the `client_id` query parameter for ids that cannot be
+// addressed as a path segment (e.g. URL client_ids used by CIMD/MCP clients).
+func clientIDFromRequest(r *http.Request, ps httprouter.Params) string {
+	if id := ps.ByName("id"); id != "" {
+		return id
+	}
+	return r.URL.Query().Get("client_id")
+}
+
 func (h *Handler) SetRoutes(admin *httprouterx.RouterAdmin, public *httprouterx.RouterPublic) {
 	admin.GET(ClientsHandlerPath, h.listOAuth2Clients)
 	admin.POST(ClientsHandlerPath, h.createOAuth2Client)
@@ -49,6 +60,13 @@ func (h *Handler) SetRoutes(admin *httprouterx.RouterAdmin, public *httprouterx.
 	admin.PUT(ClientsHandlerPath+"/:id", h.setOAuth2Client)
 	admin.PATCH(ClientsHandlerPath+"/:id", h.patchOAuth2Client)
 	admin.DELETE(ClientsHandlerPath+"/:id", h.deleteOAuth2Client)
+	// Query-param addressing (?client_id=...) for client ids that cannot be
+	// matched as a path segment, i.e. URL client_ids used by CIMD/MCP clients
+	// (the router decodes %2F, so /clients/{url} can never match). The GET
+	// variant is handled by listOAuth2Clients' client_id filter.
+	admin.PUT(ClientsHandlerPath, h.setOAuth2Client)
+	admin.PATCH(ClientsHandlerPath, h.patchOAuth2Client)
+	admin.DELETE(ClientsHandlerPath, h.deleteOAuth2Client)
 	admin.PUT(ClientsHandlerPath+"/:id/lifespans", h.setOAuth2ClientLifespans)
 
 	public.POST(DynClientsHandlerPath, h.createOidcDynamicClient)
@@ -254,7 +272,11 @@ func (h *Handler) setOAuth2Client(w http.ResponseWriter, r *http.Request, ps htt
 		return
 	}
 
-	c.ID = ps.ByName("id")
+	c.ID = clientIDFromRequest(r, ps)
+	if c.ID == "" {
+		h.r.Writer().WriteError(w, r, errorsx.WithStack(herodot.ErrBadRequest.WithReason("A client id must be provided via the path or the client_id query parameter")))
+		return
+	}
 	if err := h.updateClient(r.Context(), &c, h.r.ClientValidator().Validate); err != nil {
 		h.r.Writer().WriteError(w, r, err)
 		return
@@ -425,7 +447,11 @@ func (h *Handler) patchOAuth2Client(w http.ResponseWriter, r *http.Request, ps h
 		return
 	}
 
-	id := ps.ByName("id")
+	id := clientIDFromRequest(r, ps)
+	if id == "" {
+		h.r.Writer().WriteError(w, r, errorsx.WithStack(herodot.ErrBadRequest.WithReason("A client id must be provided via the path or the client_id query parameter")))
+		return
+	}
 	c, err := h.r.ClientManager().GetConcreteClient(r.Context(), id)
 	if err != nil {
 		h.r.Writer().WriteError(w, r, err)
@@ -507,6 +533,24 @@ type listOAuth2ClientsParameters struct {
 //	  200: listOAuth2Clients
 //	  default: errorOAuth2Default
 func (h *Handler) listOAuth2Clients(w http.ResponseWriter, r *http.Request, ps httprouter.Params) {
+	// Exact client_id filter: returns a zero- or one-element list. Exists so
+	// clients whose id is a URL (CIMD/MCP clients) can be looked up at all —
+	// such ids cannot be addressed as a path segment on GET /clients/{id}.
+	if clientID := r.URL.Query().Get("client_id"); clientID != "" {
+		c, err := h.r.ClientManager().GetConcreteClient(r.Context(), clientID)
+		if errors.Is(err, sqlcon.ErrNoRows) {
+			h.r.Writer().Write(w, r, []Client{})
+			return
+		}
+		if err != nil {
+			h.r.Writer().WriteError(w, r, err)
+			return
+		}
+		c.Secret = ""
+		h.r.Writer().Write(w, r, []Client{*c})
+		return
+	}
+
 	page, itemsPerPage := x.ParsePagination(r)
 	filters := Filter{
 		Limit:  itemsPerPage,
@@ -683,7 +727,11 @@ type deleteOAuth2Client struct {
 //	  204: emptyResponse
 //	  default: genericError
 func (h *Handler) deleteOAuth2Client(w http.ResponseWriter, r *http.Request, ps httprouter.Params) {
-	var id = ps.ByName("id")
+	var id = clientIDFromRequest(r, ps)
+	if id == "" {
+		h.r.Writer().WriteError(w, r, errorsx.WithStack(herodot.ErrBadRequest.WithReason("A client id must be provided via the path or the client_id query parameter")))
+		return
+	}
 	if err := h.r.ClientManager().DeleteClient(r.Context(), id); err != nil {
 		h.r.Writer().WriteError(w, r, err)
 		return
